@@ -32,6 +32,9 @@ class ArchitectureASmokeIT {
     private final Path root = Path.of(System.getProperty("architecture.root"));
     private final Path logDirectory = root.resolve("integration-tests/target/smoke-logs");
     private final List<Process> processes = new ArrayList<>();
+    private final Map<Process, String> applicationDetails = new HashMap<>();
+    private final Duration startupTimeout = SmokeTestSettings.startupTimeout();
+    private final Duration checkTimeout = SmokeTestSettings.checkTimeout();
     private final HttpClient client = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NORMAL).build();
     private final ObjectMapper mapper = new ObjectMapper();
@@ -42,9 +45,7 @@ class ArchitectureASmokeIT {
         // Check all ports before starting anything; never terminate existing user processes.
         requireFreePorts(8762, 8761, 8080, 8081, 8082, 8083, 8091, 8101, 8180, 8181, 8191, 8201);
         try {
-            start("config-server", 8762);
-            await(() -> "UP".equals(get(8762, "/actuator/health").path("status").asText()),
-                    "Config Server startup");
+            startAndAwait("config-server", 8762, "native");
             // Verify service/profile resolution before any clients are launched.
             for (String service : List.of("eureka-server", "api-gateway", "student-service",
                     "employee-service", "college-service")) {
@@ -60,15 +61,13 @@ class ArchitectureASmokeIT {
                     assertEquals(true, found, "Missing profile configuration for " + service + "/" + profile);
                 }
             }
-            start("eureka-server", 8761);
-            await(() -> "UP".equals(get(8761, "/actuator/health").path("status").asText()),
-                    "Eureka startup");
+            startAndAwait("eureka-server", 8761);
             for (int port : new int[]{8081, 8082, 8083}) {
-                start("student-service", port);
+                startAndAwait("student-service", port);
             }
-            start("employee-service", 8091);
-            start("college-service", 8101);
-            start("api-gateway", 8080);
+            startAndAwait("employee-service", 8091);
+            startAndAwait("college-service", 8101);
+            startAndAwait("api-gateway", 8080);
 
             // Discovery is eventually consistent; readiness is polled rather than assumed.
             await(() -> businessRecord(get(8080, "/students/101"), "Student 101"),
@@ -177,8 +176,24 @@ class ArchitectureASmokeIT {
         return matches;
     }
 
-    private void start(String module, int port) throws IOException {
-        start(module, port, "dev");
+    private void startAndAwait(String module, int port) throws Exception {
+        startAndAwait(module, port, "dev");
+    }
+
+    /** Bounds each startup independently; no next JVM starts until this one accepts traffic. */
+    private void startAndAwait(String module, int port, String profile) throws Exception {
+        Path log = logDirectory.resolve(module + "-" + port + ".log");
+        System.out.println("Starting " + module + " port=" + port + " profile=" + profile
+                + " timeout=" + startupTimeout.toSeconds() + "s log=" + log);
+        try {
+            start(module, port, profile);
+        } catch (IOException failure) {
+            throw new IOException("Cannot launch " + module + " port=" + port
+                    + " profile=" + profile + " log=" + log, failure);
+        }
+        await(() -> "UP".equals(get(port, "/actuator/health/readiness").path("status").asText()),
+                module + " startup port=" + port + " profile=" + profile + " log=" + log, startupTimeout);
+        System.out.println("READY: " + module + " port=" + port);
     }
 
     private void start(String module, int port, String profile) throws IOException {
@@ -197,6 +212,8 @@ class ArchitectureASmokeIT {
                 .redirectOutput(logDirectory.resolve(module + "-" + port + ".log").toFile())
                 .start();
         processes.add(process);
+        applicationDetails.put(process, module + " port=" + port + " profile=" + profile
+                + " pid=" + process.pid() + " log=" + logDirectory.resolve(module + "-" + port + ".log"));
     }
 
     private JsonNode get(int port, String path) throws IOException, InterruptedException {
@@ -204,7 +221,7 @@ class ArchitectureASmokeIT {
                 .timeout(Duration.ofSeconds(15)).GET().build();
         HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() != 200) {
-            throw new IOException("GET " + path + " returned HTTP " + response.statusCode());
+            throw new IOException("GET " + request.uri() + " returned HTTP " + response.statusCode());
         }
         return mapper.readTree(response.body());
     }
@@ -236,15 +253,13 @@ class ArchitectureASmokeIT {
         // Production uses the real centrally served prod profile; services remain functional.
         for (String[] service : services) {
             int port = Integer.parseInt(service[3]);
-            start(service[0], port, "prod");
-            await(() -> "UP".equals(get(port, "/actuator/health").path("status").asText()), "prod " + service[0]);
+            startAndAwait(service[0], port, "prod");
             assertBusinessRecord(get(port, "/" + service[1] + "/101"),
                     service[0].substring(0, 1).toUpperCase() + service[0].substring(1, service[0].indexOf("-")) + " 101");
             assertEquals(404, status(port, "/v3/api-docs"));
             assertEquals(404, status(port, "/swagger-ui/index.html"));
         }
-        start("api-gateway", 8180, "prod");
-        await(() -> "UP".equals(get(8180, "/actuator/health").path("status").asText()), "prod gateway");
+        startAndAwait("api-gateway", 8180, "prod");
         assertEquals(404, status(8180, "/v3/api-docs"));
         await(() -> status(8180, "/swagger-ui/index.html") == 404, "prod gateway Swagger disabled");
         for (String[] service : services) {
@@ -326,13 +341,17 @@ class ArchitectureASmokeIT {
 
     /** Retries transient HTTP/discovery failures, preserving the last cause on timeout. */
     private void await(Check check, String description) throws Exception {
-        long deadline = System.nanoTime() + Duration.ofSeconds(180).toNanos();
+        await(check, description, checkTimeout);
+    }
+
+    private void await(Check check, String description, Duration timeout) throws Exception {
+        long started = System.nanoTime();
         Exception lastFailure = null;
-        while (System.nanoTime() < deadline) {
+        while (System.nanoTime() - started < timeout.toNanos()) {
             for (Process process : processes) {
                 if (!process.isAlive()) {
                     throw new IllegalStateException("Application exited with code " + process.exitValue()
-                            + "; inspect " + logDirectory);
+                            + " while waiting for " + description + ": " + applicationDetails.get(process));
                 }
             }
             try {
@@ -346,8 +365,10 @@ class ArchitectureASmokeIT {
             }
             Thread.sleep(2000);
         }
-        throw new IllegalStateException("Timed out waiting for " + description + "; inspect " + logDirectory,
-                lastFailure);
+        throw new IllegalStateException("Timed out after " + timeout.toSeconds() + "s waiting for " + description
+                + "; last failure=" + (lastFailure == null ? "condition not satisfied" : lastFailure)
+                + "; applications=" + processes.stream().map(p -> applicationDetails.get(p)
+                        + " alive=" + p.isAlive()).toList(), lastFailure);
     }
 
     private static void requireFreePorts(int... ports) throws IOException {

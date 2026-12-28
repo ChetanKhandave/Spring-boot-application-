@@ -288,3 +288,25 @@ pass that builder to `ApiClientFactory.create`, rather than using `RestClient.bu
 Custom executors/asynchronous work need explicit context propagation. This setup does not
 instrument every Java method or database query or store complete trace timelines.
 The smoke test checks W3C propagation, generated IDs, separate requests, and JSON log correlation.
+
+### Smoke-test startup on slower machines
+
+`mvn clean verify` starts Config Server, Eureka, each Student instance, Employee,
+College and Gateway sequentially. Each JVM must report `UP` at
+`/actuator/health/readiness` before the next starts; Gateway readiness is checked
+before route discovery. Production-profile instances use the same startup checks.
+This reduces simultaneous startup load, although already-started JVMs remain running.
+Stop manually started demo applications before running the test.
+
+Each application gets a 600-second startup allowance. Discovery, metrics and log
+checks retain a separate 180-second allowance. Override either from Command Prompt:
+
+```bat
+mvn clean verify -Dsmoke.startup.timeout.seconds=900 -Dsmoke.check.timeout.seconds=300
+```
+
+Both settings require positive whole seconds. A longer timeout accommodates slow
+startup; it does not resolve a hung application. Startup progress prints the module,
+port and log path. Failures identify the awaited application, elapsed allowance,
+last connection/HTTP failure, and launched process details. Logs remain in
+`integration-tests/target/smoke-logs` after cleanup; copy them before `mvn clean`.
